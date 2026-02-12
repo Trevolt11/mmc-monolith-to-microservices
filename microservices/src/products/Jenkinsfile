@@ -1,0 +1,127 @@
+pipeline{
+  agent {
+    kubernetes {
+      yaml """
+        apiVersion: v1
+        kind: Pod
+        metadata:
+          labels:
+            label: jenkins-build
+        spec:
+          serviceAccountName: jenkins
+          containers:
+          - name: podman-builder
+            image: mgoltzsche/podman:minimal
+            command:
+              - cat
+            tty: true
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 1000
+              runAsGroup: 1000
+              readOnlyRootFilesystem: false
+              privileged: true
+              allowPrivilegeEscalation: true
+              capabilities:
+                drop:
+                - KILL
+                - MKNOD
+            env:
+              - name: HOME
+                value: /home/jenkins/agent
+          - name: kubectl
+            image: gcr.io/cloud-builders/kubectl
+            command:
+            - cat
+            tty: true
+
+"""
+    }
+  }
+  environment {
+    ENV_TARGET		    = 'dev'
+    SERVICE_NAME            = 'products'
+    K8S_NAMESPACE           = 'front-store'
+
+    K8S_DEPLOY_FILE         = "deployment.yaml"
+    K8S_SVC_FILE	    = "service.yaml"
+    REGISTRY_LOGIN_SERVER   = 'mmcdevops.azurecr.io'
+
+    SOURCE_CODE_ROOT        = "microservices/src/${SERVICE_NAME}"
+
+    ARTIFACTORY_ROOT        = "${REGISTRY_LOGIN_SERVER}"
+    BUILD_IMAGE             = "marzanconsulting/${SERVICE_NAME}"
+    GIT_COMMIT_SHORT        = """${ sh( returnStdout: true, script:'git log --format="%h" -n 1').trim() }"""
+    BUILD_TAG_MINOR         = "b${BUILD_NUMBER}-${GIT_COMMIT_SHORT}"
+    BUILD_IMAGE_FULL        = "${ARTIFACTORY_ROOT}/${BUILD_IMAGE}:${BUILD_TAG_MINOR}"    
+    SEARCH_IMAGE_TAG        = "gcr.io/local/${SERVICE_NAME}:1.0.0"
+  }
+  stages{
+    stage('Build Image') {
+      steps {
+        container('podman-builder'){
+          dir("${SOURCE_CODE_ROOT}")
+	  {
+             sh "podman info"
+             sh "podman build -t ${BUILD_IMAGE_FULL} -f Dockerfile --log-level=debug --format=docker ."
+             sh "podman images"
+          }
+        }
+      }
+    }
+    stage('Push to Registry') {
+      steps {
+        container('podman-builder'){
+           withCredentials([
+			usernamePassword(credentialsId: 'registry-credentials-id', 
+					 usernameVariable: 'REGISTRY_USERNAME', 
+					 passwordVariable: 'REGISTRY_PASSWORD') ]) 
+          {
+             sh "echo ${REGISTRY_PASSWORD} | podman login --username ${REGISTRY_USERNAME} --password-stdin ${REGISTRY_LOGIN_SERVER}"
+             sh "podman push ${BUILD_IMAGE_FULL}"
+           }
+        }
+      }
+    }
+    stage('Deploy to Dev') {
+      environment {
+         K8S_FILE_PATH = "k8s/${ENV_TARGET}/${K8S_DEPLOY_FILE}"
+      }
+      when {
+         anyOf { branch 'main'; branch 'staging'; branch 'dev'; branch 'Fix-*'; branch 'Hotfix-*'; branch 'fix-*'; branch 'hotfix-*' }
+         environment name: 'ENV_TARGET', value: 'dev'
+      }
+      steps {
+        container('kubectl'){
+          dir("${SOURCE_CODE_ROOT}")
+          {
+             sh("sed -i.bak 's#${SEARCH_IMAGE_TAG}#${BUILD_IMAGE_FULL}#' ./${K8S_FILE_PATH}")
+	     sh "kubectl apply -f ./k8s/${ENV_TARGET} --namespace=${K8S_NAMESPACE}"
+             sh "kubectl wait --for=condition=Available deployment/${SERVICE_NAME} --timeout=180s --namespace=${K8S_NAMESPACE}"
+          }
+        }
+      }
+    }
+    stage('Deploy to Prod') {
+      environment {
+         K8S_FILE_PATH = "k8s/${ENV_TARGET}/${K8S_DEPLOY_FILE}"
+      }
+      when {
+         branch 'production'
+         environment name: 'ENV_TARGET', value: 'production'
+      }
+      steps {
+        container('kubectl'){
+          dir("${SOURCE_CODE_ROOT}")
+          {
+             sh("sed -i.bak 's#${SEARCH_IMAGE_TAG}#${BUILD_IMAGE_FULL}#' ./${K8S_FILE_PATH}")
+	     sh "kubectl apply -f ./k8s/${ENV_TARGET} --namespace=${K8S_NAMESPACE}"
+             sh "kubectl wait --for=condition=Available deployment/${SERVICE_NAME} --timeout=180s --namespace=${K8S_NAMESPACE}"
+          }
+        }
+      }
+    }
+ 
+  } // stages
+} // pipeline
+
